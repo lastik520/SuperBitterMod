@@ -4,6 +4,11 @@
 
 // Ключи настроек
 static NSString *const kAccentColorHexKey      = @"CustomTikTokAccentHex";
+static NSString *const kAccent2EnabledKey      = @"CustomAccent2Enabled";   // перекраска второго акцента (бирюзовый цвет TikTok)
+static NSString *const kAccent2HexKey          = @"CustomTikTokAccent2Hex";
+static NSString *const kStoryRingEnabledKey    = @"CustomStoryRingEnabled"; // свои цвета колец историй
+static NSString *const kStoryRing1Key          = @"CustomStoryRing1Hex";
+static NSString *const kStoryRing2Key          = @"CustomStoryRing2Hex";
 static NSString *const kOLEDEnabledKey         = @"CustomOLEDTheme";       // OLED-тема: серые фоны больших панелей → чёрный
 static NSString *const kPlusCustomEnabledKey   = @"CustomPlusEnabled";
 static NSString *const kPlusCenterColorKey     = @"CustomPlusCenterHex";
@@ -26,6 +31,9 @@ static NSString *const kAccentUserPresetsKey  = @"CustomTikTokAccentPresets";
 static UIColor *cachedAccentColor = nil;
 static BOOL pickerIsOpen = NO;
 static BOOL gOLEDEnabled = NO; // кэш настройки OLED-темы
+static BOOL gAccent2Active = NO;      // кэш: перекрашивать второй акцент
+static BOOL gStoryRingEnabled = NO;   // кэш: свои цвета колец историй
+static UIColor *cachedAccent2Color = nil;
 static NSString *const kPlusChangedNotification = @"CustomPlusChanged";
 static NSCache *recoloredImageCache = nil;
 // метка слоёв мода: внутрь них перекраска акцентом не заходит
@@ -35,6 +43,13 @@ static NSString *const kModLayerName = @"SuperBitterModLayer";
 @interface UIView (CustomAccent)
 - (void)cc_setBackgroundColor:(UIColor *)color;
 @end
+
+@interface CAGradientLayer (CustomAccent)
+- (void)cc_setColors:(NSArray *)colors;
+@end
+
+// определена ниже, после AccentColorController
+static void CCRefreshAllWindowsNow(void);
 
 #pragma mark - Утилиты цвета и HEX
 
@@ -123,6 +138,16 @@ static BOOL IsInsideCustomSheet(UIView *view) {
 static const void *kCCOrigColorKey = &kCCOrigColorKey;
 static const void *kCCOrigBgKey    = &kCCOrigBgKey;
 
+// слой самого мода (кнопка «+», шторка настроек, палитра): не перекрашиваем
+static BOOL CCIsModLayer(CALayer *layer) {
+    for (CALayer *l = layer; l; l = l.superlayer) {
+        if ([l.name isEqualToString:kModLayerName]) return YES;
+        id d = l.delegate;
+        if ([d isKindOfClass:[UIView class]] && IsInsideCustomSheet((UIView *)d)) return YES;
+    }
+    return NO;
+}
+
 static UIColor *CCAccentReplacement(UIColor *orig, CGFloat alpha) {
     UIColor *accent = [GetCustomAccentColor() colorWithAlphaComponent:alpha];
     UIColor *rep = [UIColor colorWithCGColor:accent.CGColor]; // отдельный объект, чтобы не метить общий акцент
@@ -132,9 +157,9 @@ static UIColor *CCAccentReplacement(UIColor *orig, CGFloat alpha) {
 }
 
 static BOOL IsTikTokBrandPinkRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
-    if (a < 0.35) return NO;
+    if (a < 0.03) return NO; // в светлой теме много розовых подложек с очень малой непрозрачностью
     BOOL isRedDominant = (r >= 0.76 && r <= 1.0);
-    BOOL isGreenLow = (g >= 0.02 && g <= 0.38);
+    BOOL isGreenLow = (g >= 0.0 && g <= 0.38); // красный светлой темы бывает с нулевым зелёным (#E8004C)
     BOOL isBluePinkish = (b >= 0.15 && b <= 0.52);
     BOOL isPinkRatio = (r - g >= 0.48) && (b >= g * 0.82);
     return isRedDominant && isGreenLow && isBluePinkish && isPinkRatio;
@@ -264,6 +289,143 @@ static void CCFixAvatarPlaceholder(UIView *v) {
     [v cc_setBackgroundColor:ColorFromHex(palette[idx])];
 }
 
+#pragma mark - Второй акцент и кольца историй
+
+static UIColor *GetSecondAccentColor(void) {
+    if (!cachedAccent2Color) {
+        cachedAccent2Color = ColorFromHex(GetSavedHex(kAccent2HexKey, @"#25F4EE")) ?: ColorFromHex(@"#25F4EE");
+    }
+    return cachedAccent2Color;
+}
+
+// Бирюзовый второй цвет бренда: #25F4EE, #20D5EC, #00F2EA и близкие к ним
+static BOOL IsTikTokSecondaryCyanRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    if (a < 0.03) return NO;
+    if (r > 0.28 || g < 0.75 || b < 0.75 || fabs(g - b) > 0.2) return NO;
+    // собственный акцент пользователя (например, тоже бирюзовый) не трогаем
+    CGFloat ar = 0, ag = 0, ab = 0, aa = 0;
+    if ([GetCustomAccentColor() getRed:&ar green:&ag blue:&ab alpha:&aa] &&
+        fabs(r - ar) < 0.03 && fabs(g - ag) < 0.03 && fabs(b - ab) < 0.03) return NO;
+    return YES;
+}
+
+static BOOL IsTikTokSecondaryCyan(UIColor *color) {
+    if (!gAccent2Active || !color) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([color getRed:&r green:&g blue:&b alpha:&a] && IsTikTokSecondaryCyanRGBA(r, g, b, a)) return YES;
+    if (CCIsDynamicColor(color)) {
+        if (@available(iOS 13.0, *)) {
+            UIUserInterfaceStyle styles[] = {UIUserInterfaceStyleLight, UIUserInterfaceStyleDark};
+            for (int i = 0; i < 2; i++) {
+                UIColor *res = [color resolvedColorWithTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:styles[i]]];
+                if ([res getRed:&r green:&g blue:&b alpha:&a] && IsTikTokSecondaryCyanRGBA(r, g, b, a)) return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL IsTikTokSecondaryCyanCG(CGColorRef c) {
+    if (!gAccent2Active || !c) return NO;
+    return IsTikTokSecondaryCyan([UIColor colorWithCGColor:c]);
+}
+
+// nil, если цвет не бирюзовый или перекраска выключена
+static UIColor *CCSecondaryReplacement(UIColor *c) {
+    if (!IsTikTokSecondaryCyan(c)) return nil;
+    return [GetSecondAccentColor() colorWithAlphaComponent:CGColorGetAlpha(c.CGColor)];
+}
+
+// --- кольца историй: градиентный слой с маской-кольцом вокруг аватарки ---
+static const void *kCCRingOrigKey = &kCCRingOrigKey; // исходные цвета градиента, пока кольцо перекрашено модом
+
+static BOOL CCColorsHaveHue(NSArray *cols) {
+    for (id o in cols) {
+        if (CFGetTypeID((__bridge CFTypeRef)o) != CGColorGetTypeID()) continue;
+        UIColor *c = [UIColor colorWithCGColor:(__bridge CGColorRef)o];
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        if (![c getRed:&r green:&g blue:&b alpha:&a]) continue;
+        if (a >= 0.5 && (MAX(r, MAX(g, b)) - MIN(r, MIN(g, b))) >= 0.25) return YES; // у просмотренной истории кольцо серое
+    }
+    return NO;
+}
+
+static BOOL CCLooksLikeStoryRing(CAGradientLayer *g) {
+    CGSize s = g.bounds.size;
+    if (s.width < 20.0 || s.width > 160.0 || fabs(s.width - s.height) > 3.0) return NO;
+    if (![g.mask isKindOfClass:[CAShapeLayer class]]) return NO;
+    CAShapeLayer *sh = (CAShapeLayer *)g.mask;
+    BOOL stroked = (sh.strokeColor != NULL && sh.lineWidth > 0.5 &&
+                    (sh.fillColor == NULL || CGColorGetAlpha(sh.fillColor) < 0.01));
+    BOOL hole = [sh.fillRule isEqualToString:kCAFillRuleEvenOdd];
+    return stroked || hole;
+}
+
+// n цветов от «цвет 1» к «цвет 2»; по умолчанию это акцент и второй акцент
+static NSArray *CCRingColors(NSUInteger n) {
+    UIColor *c1 = ColorFromHex(GetSavedHex(kStoryRing1Key, HexFromColor(GetCustomAccentColor()))) ?: GetCustomAccentColor();
+    UIColor *c2 = ColorFromHex(GetSavedHex(kStoryRing2Key, HexFromColor(GetSecondAccentColor()))) ?: GetSecondAccentColor();
+    CGFloat r1 = 0, g1 = 0, b1 = 0, a1 = 0, r2 = 0, g2 = 0, b2 = 0, a2 = 0;
+    [c1 getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
+    [c2 getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
+    NSMutableArray *out = [NSMutableArray array];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    for (NSUInteger i = 0; i < n; i++) {
+        CGFloat t = (n > 1) ? (CGFloat)i / (CGFloat)(n - 1) : 0.0;
+        CGFloat comps[4] = { r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t, 1.0 };
+        CGColorRef cg = CGColorCreate(cs, comps);
+        if (cg) [out addObject:(__bridge_transfer id)cg];
+    }
+    CGColorSpaceRelease(cs);
+    return out;
+}
+
+static void CCApplyStoryRings(UIView *v) {
+    NSArray *subs = v.layer.sublayers;
+    if (subs.count == 0) return;
+    for (CALayer *l in subs) {
+        if (![l isKindOfClass:[CAGradientLayer class]]) continue;
+        CAGradientLayer *g = (CAGradientLayer *)l;
+        NSArray *orig = objc_getAssociatedObject(g, kCCRingOrigKey);
+        if (!gStoryRingEnabled) {
+            if (orig) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                [g cc_setColors:orig]; // исходная реализация: без перехвата
+                [CATransaction commit];
+                objc_setAssociatedObject(g, kCCRingOrigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            continue;
+        }
+        if (!orig) {
+            if (!CCLooksLikeStoryRing(g) || !CCColorsHaveHue(g.colors) || CCIsModLayer(g)) continue;
+            orig = g.colors;
+            objc_setAssociatedObject(g, kCCRingOrigKey, orig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSArray *ours = CCRingColors(orig.count);
+        if (ours.count && ![g.colors isEqual:ours]) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [g cc_setColors:ours];
+            [CATransaction commit];
+        }
+    }
+}
+
+static void CCRefreshRingsHierarchy(UIView *v) {
+    if (!v || IsInsideCustomSheet(v)) return;
+    CCApplyStoryRings(v);
+    NSArray *subs = [v.subviews copy];
+    for (UIView *s in subs) CCRefreshRingsHierarchy(s);
+}
+
+static void CCRefreshRingsAllWindows(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) CCRefreshRingsHierarchy(w);
+    }
+}
+
 #pragma mark - OLED-тема
 
 static const void *kCCOLEDOrigKey  = &kCCOLEDOrigKey;  // исходный фон вью до затемнения
@@ -288,19 +450,66 @@ static BOOL CCIsDarkNeutralBackground(UIColor *color, UITraitCollection *traits)
     return (mx - mn) <= 0.08;               // только нейтральные серые (допускаем лёгкий синеватый оттенок)
 }
 
-// Только большие панели: экраны, комментарии, ячейки. Поля ввода, кнопки, карточки со скруглением остаются серыми.
+// Узкая серая «затухалка» у края поля (например, между полем поиска и кнопкой микрофона): тёмно-серый
+// горизонтальный градиент. В OLED-теме скрываем такие слои, они дают видимую серую полосу.
+static const void *kCCHiddenFadeKey = &kCCHiddenFadeKey;
+
+static BOOL CCIsDarkFadeGradient(CAGradientLayer *g) {
+    NSArray *cols = g.colors;
+    if (cols.count < 2 || cols.count > 3) return NO;
+    CGSize sz = g.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0 || sz.width > 120.0 || sz.height > 90.0) return NO;
+    CGPoint sp = g.startPoint, ep = g.endPoint;
+    if (fabs(ep.x - sp.x) < 0.5 || fabs(ep.y - sp.y) > 0.25) return NO; // только горизонтальные
+    BOOL anyDark = NO;
+    for (id obj in cols) {
+        if (CFGetTypeID((__bridge CFTypeRef)obj) != CGColorGetTypeID()) return NO;
+        UIColor *c = [UIColor colorWithCGColor:(__bridge CGColorRef)obj];
+        CGFloat r = 0, gg = 0, b = 0, a = 0, w = 0;
+        if (![c getRed:&r green:&gg blue:&b alpha:&a]) {
+            if (![c getWhite:&w alpha:&a]) return NO;
+            r = gg = b = w;
+        }
+        if (a < 0.05) continue; // прозрачный конец градиента
+        CGFloat mx = MAX(r, MAX(gg, b)), mn = MIN(r, MIN(gg, b));
+        if (mx > 0.20 || (mx - mn) > 0.08) return NO; // не тёмно-серый
+        anyDark = YES;
+    }
+    return anyDark;
+}
+
+static void CCApplyOLEDGradients(UIView *v) {
+    NSArray *subs = v.layer.sublayers;
+    if (subs.count == 0) return;
+    for (CALayer *l in subs) {
+        if (![l isKindOfClass:[CAGradientLayer class]]) continue;
+        BOOL marked = (objc_getAssociatedObject(l, kCCHiddenFadeKey) != nil);
+        if (!gOLEDEnabled) {
+            if (marked) { l.hidden = NO; objc_setAssociatedObject(l, kCCHiddenFadeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+            continue;
+        }
+        if (!marked && !l.hidden && !CCIsModLayer(l) && CCIsDarkFadeGradient((CAGradientLayer *)l)) {
+            l.hidden = YES;
+            objc_setAssociatedObject(l, kCCHiddenFadeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+// Большие панели: экраны, комментарии, ячейки, нижние шторки. Поля ввода, кнопки и карточки со скруглением
+// остаются серыми. Заголовки секций, толстые разделители и прочее оформление настроек не трогаем.
 static BOOL CCOLEDGateOK(UIView *v) {
     if ([v isKindOfClass:[UIControl class]]) return NO;
     CGSize s = v.bounds.size;
     CGFloat sw = [UIScreen mainScreen].bounds.size.width;
     if (s.width < sw * 0.55) return NO;
-    // низкие вью берём только если это полоса на всю ширину (нижняя безопасная зона под строкой ввода ~34 pt);
-    // разделители толщиной 0.5-1 pt в эту категорию не попадают
+    // низкие вью берём только если это полоса на всю ширину (нижняя безопасная зона под строкой ввода ~34 pt)
     BOOL fullWidthStrip = (s.width >= sw * 0.9 && s.height >= 16.0);
     if (s.height < 44.0 && !fullWidthStrip) return NO;
     CALayer *l = v.layer;
     CACornerMask all = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
-    if (l.cornerRadius >= 4.0 && l.maskedCorners == all) return NO; // скруглённая карточка/поле; шторка с верхними углами проходит
+    BOOL roundedAll = (l.cornerRadius >= 4.0 && l.maskedCorners == all);
+    // скруглённая карточка/поле не на всю ширину пропускается; шторка на всю ширину проходит
+    if (roundedAll && s.width < sw * 0.9) return NO;
     return YES;
 }
 
@@ -354,6 +563,7 @@ static void CCRestoreOLEDView(UIView *v) {
 
 static void CCRefreshOLEDHierarchy(UIView *v) {
     if (!v || IsInsideCustomSheet(v)) return;
+    CCApplyOLEDGradients(v);
     if (gOLEDEnabled) CCApplyOLEDToView(v); else CCRestoreOLEDView(v);
     NSArray *subs = [v.subviews copy];
     for (UIView *s in subs) CCRefreshOLEDHierarchy(s);
@@ -363,6 +573,180 @@ static void CCRefreshOLEDAllWindows(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) CCRefreshOLEDHierarchy(w);
+    }
+}
+
+#pragma mark - Инспектор (отладка)
+
+static NSString *const kDebugInspectorKey = @"CustomDebugInspector";
+static BOOL gInspectorEnabled = NO;
+static const void *kCCInspectorGestureKey = &kCCInspectorGestureKey;
+
+static NSString *CCPlainColorDesc(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0, w = 0;
+    if (![c getRed:&r green:&g blue:&b alpha:&a]) {
+        if (![c getWhite:&w alpha:&a]) return @"?";
+        r = g = b = w;
+    }
+    return [NSString stringWithFormat:@"#%02X%02X%02X/%.2f", (int)lround(r * 255), (int)lround(g * 255), (int)lround(b * 255), a];
+}
+
+static NSString *CCColorDesc(UIColor *c) {
+    if (!c) return @"nil";
+    if (CCIsDynamicColor(c)) {
+        if (@available(iOS 13.0, *)) {
+            UIColor *l = [c resolvedColorWithTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight]];
+            UIColor *d = [c resolvedColorWithTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]];
+            return [NSString stringWithFormat:@"dyn(light=%@ dark=%@)", CCPlainColorDesc(l), CCPlainColorDesc(d)];
+        }
+    }
+    return CCPlainColorDesc(c);
+}
+
+static NSString *CCMaskDesc(CALayer *m) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@(%.0fx%.0f)", NSStringFromClass([m class]), m.bounds.size.width, m.bounds.size.height];
+    if ([m isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *sh = (CAShapeLayer *)m;
+        CGRect bb = sh.path ? CGPathGetBoundingBox(sh.path) : CGRectZero;
+        [s appendFormat:@" fillRule=%@ path=%.0fx%.0f", sh.fillRule, bb.size.width, bb.size.height];
+    }
+    if (m.sublayers.count) [s appendFormat:@" sublayers=%lu", (unsigned long)m.sublayers.count];
+    return s;
+}
+
+// маска и режим наложения слоя: так обычно делают «вырез» вокруг значка на аватарке
+static void CCAppendLayerCompositing(NSMutableString *line, CALayer *l) {
+    if (l.mask) [line appendFormat:@" MASK=%@", CCMaskDesc(l.mask)];
+    id cf = l.compositingFilter;
+    if (cf) [line appendFormat:@" compositingFilter=%@", cf];
+    if (l.masksToBounds) [line appendString:@" clips"];
+}
+
+static void CCDumpWalk(UIView *v, CGPoint pt, UIWindow *win, int depth, NSMutableString *out, int *count) {
+    if (*count >= 70 || v.hidden || v.alpha < 0.01 || IsInsideCustomSheet(v)) return;
+    CGRect fr = [v convertRect:v.bounds toView:win];
+    if (!CGRectContainsPoint(fr, pt)) return;
+
+    NSMutableString *line = [NSMutableString string];
+    for (int i = 0; i < depth && i < 30; i++) [line appendString:@" "];
+    [line appendFormat:@"%@ (%.0f,%.0f %.0fx%.0f)", NSStringFromClass([v class]), fr.origin.x, fr.origin.y, fr.size.width, fr.size.height];
+    if (v.backgroundColor) [line appendFormat:@" bg=%@", CCColorDesc(v.backgroundColor)];
+    else if (v.layer.backgroundColor) [line appendFormat:@" layerBg=%@", CCPlainColorDesc([UIColor colorWithCGColor:v.layer.backgroundColor])];
+    if (v.alpha < 1.0) [line appendFormat:@" alpha=%.2f", v.alpha];
+    if (v.layer.cornerRadius > 0) [line appendFormat:@" radius=%.0f", v.layer.cornerRadius];
+    CCAppendLayerCompositing(line, v.layer);
+    if ([v isKindOfClass:[UILabel class]]) {
+        UILabel *lb = (UILabel *)v;
+        NSString *t = lb.text ?: lb.attributedText.string ?: @"";
+        if (t.length > 18) t = [[t substringToIndex:18] stringByAppendingString:@"…"];
+        [line appendFormat:@" text=\"%@\" color=%@", t, CCColorDesc(lb.textColor)];
+    } else if ([v isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)v;
+        [line appendFormat:@" image=%.0fx%.0f renderingMode=%ld tint=%@", iv.image.size.width, iv.image.size.height, (long)iv.image.renderingMode, CCColorDesc(iv.tintColor)];
+    } else if ([v isKindOfClass:[UIVisualEffectView class]]) {
+        [line appendString:@" blur"];
+    }
+    [out appendFormat:@"%@\n", line];
+    (*count)++;
+
+    // слои без своей вью: градиенты, фигуры
+    for (CALayer *l in v.layer.sublayers) {
+        if ([l.delegate isKindOfClass:[UIView class]]) continue;
+        CGRect lf = [l convertRect:l.bounds toLayer:win.layer];
+        if (!CGRectContainsPoint(lf, pt)) continue;
+        NSMutableString *ll = [NSMutableString string];
+        for (int i = 0; i < depth + 1 && i < 30; i++) [ll appendString:@" "];
+        [ll appendFormat:@"• %@ (%.0f,%.0f %.0fx%.0f)", NSStringFromClass([l class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height];
+        if (l.hidden) [ll appendString:@" HIDDEN"];
+        CCAppendLayerCompositing(ll, l);
+        if (objc_getAssociatedObject(l, kCCHiddenFadeKey)) [ll appendString:@" (скрыт модом)"];
+        if (l.backgroundColor) [ll appendFormat:@" bg=%@", CCPlainColorDesc([UIColor colorWithCGColor:l.backgroundColor])];
+        if ([l isKindOfClass:[CAGradientLayer class]]) {
+            CAGradientLayer *gl = (CAGradientLayer *)l;
+            NSMutableArray *cs = [NSMutableArray array];
+            for (id o in gl.colors) {
+                if (CFGetTypeID((__bridge CFTypeRef)o) == CGColorGetTypeID()) [cs addObject:CCPlainColorDesc([UIColor colorWithCGColor:(__bridge CGColorRef)o])];
+            }
+            [ll appendFormat:@" colors=[%@] from(%.1f,%.1f) to(%.1f,%.1f)", [cs componentsJoinedByString:@" "], gl.startPoint.x, gl.startPoint.y, gl.endPoint.x, gl.endPoint.y];
+        } else if ([l isKindOfClass:[CAShapeLayer class]]) {
+            CGColorRef fc = ((CAShapeLayer *)l).fillColor;
+            if (fc) [ll appendFormat:@" fill=%@", CCPlainColorDesc([UIColor colorWithCGColor:fc])];
+        }
+        [out appendFormat:@"%@\n", ll];
+        (*count)++;
+    }
+    for (UIView *s in v.subviews) CCDumpWalk(s, pt, win, depth + 1, out, count);
+}
+
+@interface CCInspectorTarget : NSObject <UIGestureRecognizerDelegate>
++ (instancetype)shared;
+- (void)handle:(UILongPressGestureRecognizer *)g;
+@end
+
+@implementation CCInspectorTarget
++ (instancetype)shared {
+    static CCInspectorTarget *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [CCInspectorTarget new]; });
+    return inst;
+}
+
+- (void)handle:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *win = (UIWindow *)g.view;
+    if (![win isKindOfClass:[UIWindow class]]) return;
+    CGPoint p = [g locationInView:win];
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"Инспектор: точка (%.0f,%.0f), окно %.0fx%.0f, тема=%ld (1 светлая, 2 тёмная), oled=%d\n",
+        p.x, p.y, win.bounds.size.width, win.bounds.size.height, (long)win.traitCollection.userInterfaceStyle, gOLEDEnabled];
+    int count = 0;
+    CCDumpWalk(win, p, win, 0, out, &count);
+    [UIPasteboard generalPasteboard].string = out;
+
+    UILabel *toast = [[UILabel alloc] init];
+    toast.tag = 778899; // метка мода, чтобы твик не перекрашивал и не разбирал сам тост
+    toast.text = @"  Иерархия скопирована  ";
+    toast.textColor = [UIColor whiteColor];
+    toast.font = [UIFont boldSystemFontOfSize:14];
+    toast.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.85];
+    toast.layer.cornerRadius = 14;
+    toast.clipsToBounds = YES;
+    [toast sizeToFit];
+    toast.frame = CGRectMake((win.bounds.size.width - toast.bounds.size.width) / 2.0, 70, toast.bounds.size.width, 30);
+    [win addSubview:toast];
+    [UIView animateWithDuration:0.3 delay:1.3 options:0 animations:^{ toast.alpha = 0; } completion:^(BOOL f) { [toast removeFromSuperview]; }];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    return YES;
+}
+@end
+
+static void CCInstallInspectorOnWindow(UIWindow *w) {
+    if (!w || objc_getAssociatedObject(w, kCCInspectorGestureKey)) return;
+    UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:[CCInspectorTarget shared] action:@selector(handle:)];
+    g.numberOfTouchesRequired = 3;
+    g.minimumPressDuration = 0.7;
+    g.cancelsTouchesInView = NO;
+    g.delegate = [CCInspectorTarget shared];
+    [w addGestureRecognizer:g];
+    objc_setAssociatedObject(w, kCCInspectorGestureKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void CCRefreshInspectorAllWindows(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (gInspectorEnabled) {
+                CCInstallInspectorOnWindow(w);
+            } else {
+                UIGestureRecognizer *g = objc_getAssociatedObject(w, kCCInspectorGestureKey);
+                if (g) {
+                    [w removeGestureRecognizer:g];
+                    objc_setAssociatedObject(w, kCCInspectorGestureKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+        }
     }
 }
 
@@ -384,7 +768,7 @@ static BOOL IsLikelyLikeHeartView(UIView *view) {
 }
 
 // Поддержка иконок от 6x6 px (лайк автора в комментах) до 64x64 px
-static UIImage *RecolorLikeHeartOnly(UIImage *image) {
+static UIImage *CCRecolorHeartCore(UIImage *image) {
     if (!image || image.size.width < 6 || image.size.height < 6 || image.size.width > 64 || image.size.height > 64) {
         return image;
     }
@@ -466,9 +850,11 @@ static UIImage *RecolorLikeHeartOnly(UIImage *image) {
             CGFloat g = (rawData[idx + 1] / 255.0) / a;
             CGFloat b = (rawData[idx + 2] / 255.0) / a;
             if (r < 0.2) continue; // тёмные пиксели (обводка) не трогаем
-            // оттенок проверяем независимо от яркости: смесь розового с чёрной обводкой тоже розовая, только темнее
-            if (!IsTikTokBrandPinkRGBA(1.0, MIN(1.0, g / r), MIN(1.0, b / r), 1.0)) continue;
-            CGFloat f = MIN(1.0, r / 0.76); // затемнённые краевые пиксели остаются затемнёнными
+            // Оттенок проверяем независимо от яркости: смесь красного с чёрной обводкой тоже красная, только темнее.
+            // Берём любой насыщенный красный/розовый, а не только точный цвет бренда: сердечко может быть с градиентом.
+            if ((r - MAX(g, b)) / r < 0.40) continue;
+            if (g > r * 0.70 || b > r * 0.80) continue;
+            CGFloat f = MIN(1.0, r / 0.90); // затемнённые краевые пиксели остаются затемнёнными
             rawData[idx]     = (unsigned char)lround(MIN(1.0, ar * f) * a * 255.0);
             rawData[idx + 1] = (unsigned char)lround(MIN(1.0, ag * f) * a * 255.0);
             rawData[idx + 2] = (unsigned char)lround(MIN(1.0, ab * f) * a * 255.0);
@@ -496,6 +882,45 @@ static UIImage *RecolorLikeHeartOnly(UIImage *image) {
 
     free(rawData);
     return image;
+}
+
+// Картинка сердечка у TikTok двухвариантная (светлая/тёмная, цвет обводки зависит от темы).
+// Красим обе версии и собираем новый ассет, чтобы обводка по-прежнему подстраивалась под тему.
+static const void *kCCHeartAssetKey = &kCCHeartAssetKey;
+
+static UIImage *RecolorLikeHeartOnly(UIImage *image) {
+    if (!image) return image;
+    UIImageAsset *asset = image.imageAsset;
+    if (asset) {
+        UITraitCollection *lt = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+        UITraitCollection *dt = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark];
+        UIImage *l = [asset imageWithTraitCollection:lt];
+        UIImage *d = [asset imageWithTraitCollection:dt];
+        if (l.CGImage && d.CGImage && l.CGImage != d.CGImage) {
+            if (!recoloredImageCache) {
+                recoloredImageCache = [[NSCache alloc] init];
+                recoloredImageCache.countLimit = 80;
+            }
+            NSString *key = [NSString stringWithFormat:@"dyn_%p_%p_%@", l.CGImage, d.CGImage, HexFromColor(GetCustomAccentColor())];
+            UIImage *cached = [recoloredImageCache objectForKey:key];
+            if (cached) return cached;
+
+            UIImage *rl = CCRecolorHeartCore(l);
+            UIImage *rd = CCRecolorHeartCore(d);
+            if (rl == l && rd == d) return image; // ничего розового, не трогаем
+            UIImageAsset *newAsset = [[UIImageAsset alloc] init];
+            [newAsset registerImage:rl withTraitCollection:lt];
+            [newAsset registerImage:rd withTraitCollection:dt];
+            UIImage *res = [newAsset imageWithTraitCollection:image.traitCollection];
+            if (res) {
+                objc_setAssociatedObject(res, kCCHeartAssetKey, newAsset, OBJC_ASSOCIATION_RETAIN_NONATOMIC); // ассет должен жить, пока жива картинка
+                [recoloredImageCache setObject:res forKey:key];
+                return res;
+            }
+            return image;
+        }
+    }
+    return CCRecolorHeartCore(image);
 }
 
 #pragma mark - Кастомная векторная кнопка Плюс (точная копия без полосок сверху)
@@ -934,6 +1359,12 @@ static void RefreshViewHierarchy(UIView *view) {
         CGFloat a = CGColorGetAlpha(view.tintColor.CGColor);
         view.tintColor = [GetCustomAccentColor() colorWithAlphaComponent:a];
     }
+    if (gAccent2Active) {
+        UIColor *secBg = CCSecondaryReplacement(view.backgroundColor);
+        if (secBg) [view cc_setBackgroundColor:secBg];
+        UIColor *secTint = CCSecondaryReplacement(view.tintColor);
+        if (secTint) view.tintColor = secTint;
+    }
     if ([view isKindOfClass:[UIImageView class]] && IsLikelyLikeHeartView(view)) {
         UIImageView *iv = (UIImageView *)view;
         if (iv.image) {
@@ -997,7 +1428,10 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     ColorTargetGrad1,
     ColorTargetGrad2,
     ColorTargetPlusRight,
-    ColorTargetGrad3
+    ColorTargetGrad3,
+    ColorTargetAccent2,
+    ColorTargetRing1,
+    ColorTargetRing2
 };
 
 @interface AccentColorSheetViewController : UIViewController <UIColorPickerViewControllerDelegate>
@@ -1115,6 +1549,39 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     [accPreview addSubview:self.previewHeart];
     y += 100.0;
 
+    // --- ДОПОЛНИТЕЛЬНЫЕ ЦВЕТА ---
+    UILabel *extraTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 28)];
+    extraTitle.text = @"Цвета";
+    extraTitle.textColor = [UIColor whiteColor];
+    extraTitle.font = [UIFont boldSystemFontOfSize:26];
+    [self.mainScroll addSubview:extraTitle];
+    y += 38.0;
+
+    [self addSwitchRowToCard:self.mainScroll atY:y title:@"Перекрасить второй акцент" isOn:gAccent2Active action:@selector(toggleAccent2:)];
+    y += 46.0;
+    y = [self addColorRowAtY:y title:@"Второй акцентный цвет" target:ColorTargetAccent2];
+
+    UILabel *acc2Desc = [[UILabel alloc] initWithFrame:CGRectMake(pad, y - 6, cardW, 40)];
+    acc2Desc.text = @"Бирюзовый цвет TikTok (#25F4EE) встречается редко. На уже открытых экранах может понадобиться перезайти.";
+    acc2Desc.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    acc2Desc.font = [UIFont systemFontOfSize:13.5];
+    acc2Desc.numberOfLines = 0;
+    [self.mainScroll addSubview:acc2Desc];
+    y += 44.0;
+
+    [self addSwitchRowToCard:self.mainScroll atY:y title:@"Свои цвета колец историй" isOn:gStoryRingEnabled action:@selector(toggleStoryRing:)];
+    y += 46.0;
+    y = [self addColorRowAtY:y title:@"Кольцо истории: цвет 1" target:ColorTargetRing1];
+    y = [self addColorRowAtY:y title:@"Кольцо истории: цвет 2" target:ColorTargetRing2];
+
+    UILabel *ringDesc = [[UILabel alloc] initWithFrame:CGRectMake(pad, y - 6, cardW, 40)];
+    ringDesc.text = @"Градиентное кольцо вокруг аватарки с историей. Если кольцо не поменялось, пришлите дамп инспектора.";
+    ringDesc.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    ringDesc.font = [UIFont systemFontOfSize:13.5];
+    ringDesc.numberOfLines = 0;
+    [self.mainScroll addSubview:ringDesc];
+    y += 52.0;
+
     // --- ТЕМА ---
     UILabel *themeTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 28)];
     themeTitle.text = @"Тема";
@@ -1132,6 +1599,17 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     oledDesc.font = [UIFont systemFontOfSize:13.5];
     oledDesc.numberOfLines = 0;
     [self.mainScroll addSubview:oledDesc];
+    y += 66.0;
+
+    [self addSwitchRowToCard:self.mainScroll atY:y title:@"Инспектор (отладка)" isOn:gInspectorEnabled action:@selector(toggleInspector:)];
+    y += 46.0;
+
+    UILabel *inspDesc = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 56)];
+    inspDesc.text = @"Удерживайте три пальца 0,7 с на проблемном месте: список вью и слоёв под пальцем скопируется в буфер. Вставьте его в чат, и я точно увижу, что там.";
+    inspDesc.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    inspDesc.font = [UIFont systemFontOfSize:13.5];
+    inspDesc.numberOfLines = 0;
+    [self.mainScroll addSubview:inspDesc];
     y += 66.0;
 
     // --- КНОПКА ПЛЮС, в том же стиле ---
@@ -1449,6 +1927,9 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
         case ColorTargetGrad1:        return GetSavedHex(PlusKey(kPlusGradColor1Key), @"#8BE9FF");
         case ColorTargetGrad2:        return GetSavedHex(PlusKey(kPlusGradColor2Key), @"#FFFFFF");
         case ColorTargetGrad3:        return GetSavedHex(PlusKey(kPlusGradColor3Key), @"#FFA3C4");
+        case ColorTargetAccent2:      return GetSavedHex(kAccent2HexKey, @"#25F4EE");
+        case ColorTargetRing1:        return GetSavedHex(kStoryRing1Key, HexFromColor(GetCustomAccentColor()));
+        case ColorTargetRing2:        return GetSavedHex(kStoryRing2Key, HexFromColor(GetSecondAccentColor()));
     }
 }
 
@@ -1482,14 +1963,26 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
         case ColorTargetGrad3:
             [ud setObject:hex forKey:PlusKey(kPlusGradColor3Key)];
             break;
+        case ColorTargetAccent2:
+            cachedAccent2Color = color;
+            [ud setObject:hex forKey:kAccent2HexKey];
+            break;
+        case ColorTargetRing1:
+            [ud setObject:hex forKey:kStoryRing1Key];
+            break;
+        case ColorTargetRing2:
+            [ud setObject:hex forKey:kStoryRing2Key];
+            break;
     }
     [ud synchronize];
+    if (target == ColorTargetRing1 || target == ColorTargetRing2) CCRefreshRingsAllWindows();
+    if (target == ColorTargetAccent2) CCRefreshAllWindowsNow();
     [self refreshAllUIValues];
     if (self.onSettingsChanged) self.onSettingsChanged();
 }
 
 - (void)refreshAllUIValues {
-    NSArray *targets = @[@(ColorTargetAccent), @(ColorTargetPlusCenter), @(ColorTargetPlusBrackets), @(ColorTargetPlusIcon), @(ColorTargetGrad1), @(ColorTargetGrad2), @(ColorTargetPlusRight), @(ColorTargetGrad3)];
+    NSArray *targets = @[@(ColorTargetAccent), @(ColorTargetPlusCenter), @(ColorTargetPlusBrackets), @(ColorTargetPlusIcon), @(ColorTargetGrad1), @(ColorTargetGrad2), @(ColorTargetPlusRight), @(ColorTargetGrad3), @(ColorTargetAccent2), @(ColorTargetRing1), @(ColorTargetRing2)];
     for (NSNumber *tNum in targets) {
         ColorTargetType t = [tNum integerValue];
         NSString *hex = [self hexForTarget:t];
@@ -1572,6 +2065,27 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     if (sender.isOn) [ud setBool:NO forKey:kPlusStyle2Key];
     [ud synchronize];
     [self reloadControlsForCurrentDesign];
+}
+
+- (void)toggleAccent2:(UISwitch *)sender {
+    gAccent2Active = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kAccent2EnabledKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    CCRefreshAllWindowsNow();
+}
+
+- (void)toggleStoryRing:(UISwitch *)sender {
+    gStoryRingEnabled = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kStoryRingEnabledKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    CCRefreshRingsAllWindows();
+}
+
+- (void)toggleInspector:(UISwitch *)sender {
+    gInspectorEnabled = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kDebugInspectorKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    CCRefreshInspectorAllWindows();
 }
 
 - (void)toggleOLED:(UISwitch *)sender {
@@ -1773,6 +2287,10 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
 
 @end
 
+static void CCRefreshAllWindowsNow(void) {
+    [[AccentColorController sharedInstance] refreshAllWindows];
+}
+
 #pragma mark - Swizzling
 
 static void SwizzleInstanceMethod(Class cls, SEL origSel, SEL swizSel) {
@@ -1797,6 +2315,9 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
     if (!pickerIsOpen && IsTikTokBrandPinkRGBA(red, green, blue, alpha)) {
         return CCAccentReplacement(orig, alpha);
     }
+    if (!pickerIsOpen && gAccent2Active && IsTikTokSecondaryCyanRGBA(red, green, blue, alpha)) {
+        return [GetSecondAccentColor() colorWithAlphaComponent:alpha];
+    }
     return orig;
 }
 
@@ -1804,6 +2325,9 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
     UIColor *orig = [self cc_colorWithDisplayP3Red:red green:green blue:blue alpha:alpha];
     if (!pickerIsOpen && IsTikTokBrandPinkRGBA(red, green, blue, alpha)) {
         return CCAccentReplacement(orig, alpha);
+    }
+    if (!pickerIsOpen && gAccent2Active && IsTikTokSecondaryCyanRGBA(red, green, blue, alpha)) {
+        return [GetSecondAccentColor() colorWithAlphaComponent:alpha];
     }
     return orig;
 }
@@ -1818,6 +2342,8 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
     if (IsTikTokBrandPink(orig)) {
         return CCAccentReplacement(orig, 1.0);
     }
+    UIColor *sec = CCSecondaryReplacement(orig);
+    if (sec) return sec;
     return orig;
 }
 @end
@@ -1832,11 +2358,44 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
 }
 @end
 
+@implementation CAGradientLayer (CustomAccent)
+// Градиенты из цветов бренда (розовые подложки карточек в поиске) красим в акцент, сохраняя прозрачность
+- (void)cc_setColors:(NSArray *)colors {
+    // TikTok задал цвета сам: наша подмена кольца истории устарела, при следующей раскладке решим заново
+    if (objc_getAssociatedObject(self, kCCRingOrigKey)) {
+        objc_setAssociatedObject(self, kCCRingOrigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (colors.count > 0 && !pickerIsOpen && !CCIsModLayer(self)) {
+        NSMutableArray *fixed = nil;
+        for (NSUInteger i = 0; i < colors.count; i++) {
+            id obj = colors[i];
+            if (CFGetTypeID((__bridge CFTypeRef)obj) != CGColorGetTypeID()) continue;
+            CGColorRef c = (__bridge CGColorRef)obj;
+            if (IsTikTokBrandCGColor(c)) {
+                if (!fixed) fixed = [colors mutableCopy];
+                CGColorRef rep = CGColorCreateCopyWithAlpha(GetCustomAccentColor().CGColor, CGColorGetAlpha(c));
+                if (rep) fixed[i] = (__bridge_transfer id)rep;
+            } else if (IsTikTokSecondaryCyanCG(c)) {
+                if (!fixed) fixed = [colors mutableCopy];
+                CGColorRef rep2 = CGColorCreateCopyWithAlpha(GetSecondAccentColor().CGColor, CGColorGetAlpha(c));
+                if (rep2) fixed[i] = (__bridge_transfer id)rep2;
+            }
+        }
+        if (fixed) colors = fixed;
+    }
+    [self cc_setColors:colors];
+}
+@end
+
 @implementation CAShapeLayer (CustomAccent)
 - (void)cc_setFillColor:(CGColorRef)color {
     if (IsTikTokBrandCGColor(color)) {
         CGFloat a = CGColorGetAlpha(color);
         [self cc_setFillColor:[GetCustomAccentColor() colorWithAlphaComponent:a].CGColor];
+        return;
+    }
+    if (IsTikTokSecondaryCyanCG(color) && !CCIsModLayer(self)) {
+        [self cc_setFillColor:[GetSecondAccentColor() colorWithAlphaComponent:CGColorGetAlpha(color)].CGColor];
         return;
     }
     [self cc_setFillColor:color];
@@ -1846,6 +2405,10 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
     if (IsTikTokBrandCGColor(color)) {
         CGFloat a = CGColorGetAlpha(color);
         [self cc_setStrokeColor:[GetCustomAccentColor() colorWithAlphaComponent:a].CGColor];
+        return;
+    }
+    if (IsTikTokSecondaryCyanCG(color) && !CCIsModLayer(self)) {
+        [self cc_setStrokeColor:[GetSecondAccentColor() colorWithAlphaComponent:CGColorGetAlpha(color)].CGColor];
         return;
     }
     [self cc_setStrokeColor:color];
@@ -1869,6 +2432,8 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
 @implementation UIView (CustomAccent)
 - (void)cc_setBackgroundColor:(UIColor *)color {
     if (!IsInsideCustomSheet(self) && !IsStreakCountView(self)) {
+        UIColor *sec = CCSecondaryReplacement(color);
+        if (sec) color = sec; // бирюзовый → второй акцент
         UIColor *tracked = color ? objc_getAssociatedObject(color, kCCOrigColorKey) : nil;
         if (tracked) {
             // цвет уже заменён при создании: запоминаем настоящий
@@ -1898,6 +2463,11 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
         [self cc_setTintColor:[GetCustomAccentColor() colorWithAlphaComponent:CGColorGetAlpha(color.CGColor)]];
         return;
     }
+    UIColor *sec = CCSecondaryReplacement(color);
+    if (sec && !IsInsideCustomSheet(self)) {
+        [self cc_setTintColor:sec];
+        return;
+    }
     [self cc_setTintColor:color];
 }
 
@@ -1908,17 +2478,26 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
     } else if (!IsInsideCustomSheet(self)) {
         CCFixAvatarPlaceholder(self); // размеры и буква уже известны — возвращаем заглушке родной цвет
     }
-    if (gOLEDEnabled) CCApplyOLEDToView(self); // размеры уже известны — решаем, большая ли это панель
+    if (gOLEDEnabled) {
+        CCApplyOLEDToView(self); // размеры уже известны — решаем, большая ли это панель
+        CCApplyOLEDGradients(self);
+    }
+    if (gStoryRingEnabled) CCApplyStoryRings(self);
 }
 
 - (void)cc_didMoveToWindow {
     [self cc_didMoveToWindow];
+    if (gInspectorEnabled && self.window) CCInstallInspectorOnWindow(self.window);
     if (self.window && !IsInsideCustomSheet(self) && !IsStreakCountView(self)) {
         if (IsTikTokPlusButton(self)) {
             SetupCustomPlusOnButton(self);
             return;
         }
-        if (gOLEDEnabled) CCApplyOLEDToView(self);
+        if (gOLEDEnabled) {
+            CCApplyOLEDToView(self);
+            CCApplyOLEDGradients(self);
+        }
+        if (gStoryRingEnabled) CCApplyStoryRings(self);
         CCFixAvatarPlaceholder(self);
         if (IsInitialAvatarView(self)) return;
         if (IsTikTokBrandPink(self.backgroundColor)) {
@@ -1944,6 +2523,11 @@ static void SwizzleClassMethod(Class cls, SEL origSel, SEL swizSel) {
 - (void)cc_setTextColor:(UIColor *)color {
     if (!IsInsideCustomSheet(self) && !IsStreakCountView(self) && IsTikTokBrandPink(color)) {
         [self cc_setTextColor:[GetCustomAccentColor() colorWithAlphaComponent:CGColorGetAlpha(color.CGColor)]];
+        return;
+    }
+    UIColor *sec = CCSecondaryReplacement(color);
+    if (sec && !IsInsideCustomSheet(self)) {
+        [self cc_setTextColor:sec];
         return;
     }
     [self cc_setTextColor:color];
@@ -2036,12 +2620,16 @@ static void InitCustomAccentTweak(void) {
     for (NSString *key in design3) defaults[[key stringByAppendingString:@"_3"]] = design3[key];
     [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
     gOLEDEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kOLEDEnabledKey];
+    gInspectorEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kDebugInspectorKey];
+    gAccent2Active = [[NSUserDefaults standardUserDefaults] boolForKey:kAccent2EnabledKey];
+    gStoryRingEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kStoryRingEnabledKey];
 
     SwizzleClassMethod([UIColor class], @selector(colorWithRed:green:blue:alpha:), @selector(cc_colorWithRed:green:blue:alpha:));
     SwizzleClassMethod([UIColor class], @selector(colorWithDisplayP3Red:green:blue:alpha:), @selector(cc_colorWithDisplayP3Red:green:blue:alpha:));
     SwizzleClassMethod([UIColor class], @selector(colorNamed:), @selector(cc_colorNamed:));
 
     SwizzleInstanceMethod([UIImageView class], @selector(setImage:), @selector(cc_setImage:));
+    SwizzleInstanceMethod([CAGradientLayer class], @selector(setColors:), @selector(cc_setColors:));
     SwizzleInstanceMethod([CAShapeLayer class], @selector(setFillColor:), @selector(cc_setFillColor:));
     SwizzleInstanceMethod([CAShapeLayer class], @selector(setStrokeColor:), @selector(cc_setStrokeColor:));
 
@@ -2062,5 +2650,7 @@ static void InitCustomAccentTweak(void) {
         [[AccentColorController sharedInstance] attachGestureToWindow:win];
         [[AccentColorController sharedInstance] refreshAllWindows];
         if (gOLEDEnabled) CCRefreshOLEDAllWindows();
+        if (gInspectorEnabled) CCRefreshInspectorAllWindows();
+        if (gStoryRingEnabled) CCRefreshRingsAllWindows();
     });
 }
