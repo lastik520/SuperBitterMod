@@ -56,9 +56,8 @@ static void CCRefreshAllWindowsNow(void);
 // ключ настройки для того дизайна, который сейчас включён
 // номер включённого дизайна: 1 — оригинальный, 2 — второй, 3 — третий
 static NSInteger PlusDesign(void) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud boolForKey:kPlusStyle3Key]) return 3;
-    if ([ud boolForKey:kPlusStyle2Key]) return 2;
+    // Второй и третий дизайны убраны по просьбе: остался только оригинальный.
+    // Код их геометрии пока лежит в файле, но не используется.
     return 1;
 }
 
@@ -350,15 +349,22 @@ static BOOL CCColorsHaveHue(NSArray *cols) {
     return NO;
 }
 
-static BOOL CCLooksLikeStoryRing(CAGradientLayer *g) {
-    CGSize s = g.bounds.size;
-    if (s.width < 20.0 || s.width > 160.0 || fabs(s.width - s.height) > 3.0) return NO;
-    if (![g.mask isKindOfClass:[CAShapeLayer class]]) return NO;
-    CAShapeLayer *sh = (CAShapeLayer *)g.mask;
+static BOOL CCShapeMaskLooksLikeRing(CALayer *m) {
+    if (![m isKindOfClass:[CAShapeLayer class]]) return NO;
+    CAShapeLayer *sh = (CAShapeLayer *)m;
     BOOL stroked = (sh.strokeColor != NULL && sh.lineWidth > 0.5 &&
                     (sh.fillColor == NULL || CGColorGetAlpha(sh.fillColor) < 0.01));
     BOOL hole = [sh.fillRule isEqualToString:kCAFillRuleEvenOdd];
     return stroked || hole;
+}
+
+// Кольцо: градиент примерно квадратный, а маска-кольцо стоит на нём самом или на слое-родителе
+static BOOL CCLooksLikeStoryRing(CAGradientLayer *g) {
+    CGSize s = g.bounds.size;
+    if (s.width < 20.0 || s.width > 160.0 || fabs(s.width - s.height) > 3.0) return NO;
+    if (CCShapeMaskLooksLikeRing(g.mask)) return YES;
+    CALayer *sup = g.superlayer;
+    return sup && CCShapeMaskLooksLikeRing(sup.mask);
 }
 
 // n цветов от «цвет 1» к «цвет 2»; по умолчанию это акцент и второй акцент
@@ -380,11 +386,13 @@ static NSArray *CCRingColors(NSUInteger n) {
     return out;
 }
 
-static void CCApplyStoryRings(UIView *v) {
-    NSArray *subs = v.layer.sublayers;
-    if (subs.count == 0) return;
-    for (CALayer *l in subs) {
-        if (![l isKindOfClass:[CAGradientLayer class]]) continue;
+static void CCApplyStoryRingsInLayer(CALayer *layer, int depth) {
+    for (CALayer *l in layer.sublayers) {
+        if (![l isKindOfClass:[CAGradientLayer class]]) {
+            // слои без своей вью (контейнеры колец) тоже обходим, но неглубоко
+            if (depth < 3 && ![l.delegate isKindOfClass:[UIView class]]) CCApplyStoryRingsInLayer(l, depth + 1);
+            continue;
+        }
         CAGradientLayer *g = (CAGradientLayer *)l;
         NSArray *orig = objc_getAssociatedObject(g, kCCRingOrigKey);
         if (!gStoryRingEnabled) {
@@ -410,6 +418,11 @@ static void CCApplyStoryRings(UIView *v) {
             [CATransaction commit];
         }
     }
+}
+
+static void CCApplyStoryRings(UIView *v) {
+    if (v.layer.sublayers.count == 0) return;
+    CCApplyStoryRingsInLayer(v.layer, 0);
 }
 
 static void CCRefreshRingsHierarchy(UIView *v) {
@@ -622,6 +635,41 @@ static void CCAppendLayerCompositing(NSMutableString *line, CALayer *l) {
     if (l.masksToBounds) [line appendString:@" clips"];
 }
 
+// Слои без своей вью (градиенты, фигуры, контейнеры), в том числе вложенные
+static void CCDumpLayerTree(CALayer *parent, CGPoint pt, UIWindow *win, int depth, NSMutableString *out, int *count) {
+    if (depth > 12) return;
+    for (CALayer *l in parent.sublayers) {
+        if (*count >= 70) return;
+        if ([l.delegate isKindOfClass:[UIView class]]) continue;
+        CGRect lf = [l convertRect:l.bounds toLayer:win.layer];
+        if (!CGRectContainsPoint(lf, pt)) continue;
+        NSMutableString *ll = [NSMutableString string];
+        for (int i = 0; i < depth && i < 30; i++) [ll appendString:@" "];
+        [ll appendFormat:@"• %@ (%.0f,%.0f %.0fx%.0f)", NSStringFromClass([l class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height];
+        if (l.hidden) [ll appendString:@" HIDDEN"];
+        CCAppendLayerCompositing(ll, l);
+        if (objc_getAssociatedObject(l, kCCHiddenFadeKey)) [ll appendString:@" (скрыт модом)"];
+        if (objc_getAssociatedObject(l, kCCRingOrigKey)) [ll appendString:@" (кольцо перекрашено модом)"];
+        if (l.backgroundColor) [ll appendFormat:@" bg=%@", CCPlainColorDesc([UIColor colorWithCGColor:l.backgroundColor])];
+        if ([l isKindOfClass:[CAGradientLayer class]]) {
+            CAGradientLayer *gl = (CAGradientLayer *)l;
+            NSMutableArray *cs = [NSMutableArray array];
+            for (id o in gl.colors) {
+                if (CFGetTypeID((__bridge CFTypeRef)o) == CGColorGetTypeID()) [cs addObject:CCPlainColorDesc([UIColor colorWithCGColor:(__bridge CGColorRef)o])];
+            }
+            [ll appendFormat:@" colors=[%@] from(%.1f,%.1f) to(%.1f,%.1f) type=%@", [cs componentsJoinedByString:@" "], gl.startPoint.x, gl.startPoint.y, gl.endPoint.x, gl.endPoint.y, gl.type];
+            if (gl.locations.count) [ll appendFormat:@" locations=%@", [gl.locations componentsJoinedByString:@","]];
+        } else if ([l isKindOfClass:[CAShapeLayer class]]) {
+            CAShapeLayer *sl = (CAShapeLayer *)l;
+            if (sl.fillColor) [ll appendFormat:@" fill=%@", CCPlainColorDesc([UIColor colorWithCGColor:sl.fillColor])];
+            if (sl.strokeColor) [ll appendFormat:@" stroke=%@ width=%.1f", CCPlainColorDesc([UIColor colorWithCGColor:sl.strokeColor]), sl.lineWidth];
+        }
+        [out appendFormat:@"%@\n", ll];
+        (*count)++;
+        CCDumpLayerTree(l, pt, win, depth + 1, out, count);
+    }
+}
+
 static void CCDumpWalk(UIView *v, CGPoint pt, UIWindow *win, int depth, NSMutableString *out, int *count) {
     if (*count >= 70 || v.hidden || v.alpha < 0.01 || IsInsideCustomSheet(v)) return;
     CGRect fr = [v convertRect:v.bounds toView:win];
@@ -649,32 +697,7 @@ static void CCDumpWalk(UIView *v, CGPoint pt, UIWindow *win, int depth, NSMutabl
     [out appendFormat:@"%@\n", line];
     (*count)++;
 
-    // слои без своей вью: градиенты, фигуры
-    for (CALayer *l in v.layer.sublayers) {
-        if ([l.delegate isKindOfClass:[UIView class]]) continue;
-        CGRect lf = [l convertRect:l.bounds toLayer:win.layer];
-        if (!CGRectContainsPoint(lf, pt)) continue;
-        NSMutableString *ll = [NSMutableString string];
-        for (int i = 0; i < depth + 1 && i < 30; i++) [ll appendString:@" "];
-        [ll appendFormat:@"• %@ (%.0f,%.0f %.0fx%.0f)", NSStringFromClass([l class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height];
-        if (l.hidden) [ll appendString:@" HIDDEN"];
-        CCAppendLayerCompositing(ll, l);
-        if (objc_getAssociatedObject(l, kCCHiddenFadeKey)) [ll appendString:@" (скрыт модом)"];
-        if (l.backgroundColor) [ll appendFormat:@" bg=%@", CCPlainColorDesc([UIColor colorWithCGColor:l.backgroundColor])];
-        if ([l isKindOfClass:[CAGradientLayer class]]) {
-            CAGradientLayer *gl = (CAGradientLayer *)l;
-            NSMutableArray *cs = [NSMutableArray array];
-            for (id o in gl.colors) {
-                if (CFGetTypeID((__bridge CFTypeRef)o) == CGColorGetTypeID()) [cs addObject:CCPlainColorDesc([UIColor colorWithCGColor:(__bridge CGColorRef)o])];
-            }
-            [ll appendFormat:@" colors=[%@] from(%.1f,%.1f) to(%.1f,%.1f)", [cs componentsJoinedByString:@" "], gl.startPoint.x, gl.startPoint.y, gl.endPoint.x, gl.endPoint.y];
-        } else if ([l isKindOfClass:[CAShapeLayer class]]) {
-            CGColorRef fc = ((CAShapeLayer *)l).fillColor;
-            if (fc) [ll appendFormat:@" fill=%@", CCPlainColorDesc([UIColor colorWithCGColor:fc])];
-        }
-        [out appendFormat:@"%@\n", ll];
-        (*count)++;
-    }
+    CCDumpLayerTree(v.layer, pt, win, depth + 1, out, count);
     for (UIView *s in v.subviews) CCDumpWalk(s, pt, win, depth + 1, out, count);
 }
 
@@ -1099,6 +1122,7 @@ static UIBezierPath *Plus3CenterPath(void) { return PlusPathFromOps(kPlus3Center
 // после swizzle этот метод вызывает оригинальный setFillColor:, без подмены цвета
 @interface CAShapeLayer (CustomAccent)
 - (void)cc_setFillColor:(CGColorRef)color;
+- (void)cc_setStrokeColor:(CGColorRef)color;
 @end
 
 @interface CustomTikTokPlusOverlay : UIView
@@ -1229,6 +1253,14 @@ static UIBezierPath *Plus3CenterPath(void) { return PlusPathFromOps(kPlus3Center
     [self.leftLayer cc_setFillColor:leftColor.CGColor];
     [self.rightLayer cc_setFillColor:rightColor.CGColor];
     [self.centerLayer cc_setFillColor:centerColor.CGColor];
+
+    // Тонкая обводка центра его же цветом: перекрывает полупиксельный зазор на стыке со скобками,
+    // через который просвечивает чёрный фон. Плюсик на отдельном слое и не меняется.
+    CGFloat artScale = self.artLayer.transform.m11;
+    if (artScale <= 0.0) artScale = 0.2;
+    self.centerLayer.lineWidth = 0.4 / artScale; // около 0,4 pt на экране
+    self.centerLayer.lineJoin = kCALineJoinRound;
+    [self.centerLayer cc_setStrokeColor:centerColor.CGColor];
 
     // градиент только на самом плюсике
     if (![ud boolForKey:PlusKey(kPlusGradEnabledKey)]) {
@@ -1434,6 +1466,91 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     ColorTargetRing2
 };
 
+// ---------- Пресеты кнопки «+» ----------
+static NSString *const kPlusPresetsKey = @"CustomPlusPresets";
+
+static NSArray<NSString *> *CCPlusPresetKeys(void) {
+    return @[kPlusCenterColorKey, kPlusLeftColorKey, kPlusRightColorKey, kPlusIconColorKey,
+             kPlusGradEnabledKey, kPlusGradAngleKey, kPlusGradBlurKey,
+             kPlusGradColor1Key, kPlusGradColor2Key, kPlusGradColor3Key, kPlusGradThirdOffKey];
+}
+
+static NSArray<NSDictionary *> *CCLoadPlusPresets(void) {
+    NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:kPlusPresetsKey];
+    return a ?: @[];
+}
+
+// Снимок настроек текущего дизайна кнопки
+static NSDictionary *CCCapturePlusPreset(NSString *name) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *vals = [NSMutableDictionary dictionary];
+    for (NSString *key in CCPlusPresetKeys()) {
+        id v = [ud objectForKey:PlusKey(key)];
+        if (v) vals[key] = v;
+    }
+    return @{@"name": name, @"design": @(PlusDesign()), @"values": vals};
+}
+
+static void CCSavePlusPreset(NSDictionary *preset) {
+    NSMutableArray *list = [CCLoadPlusPresets() mutableCopy];
+    for (NSUInteger i = 0; i < list.count; i++) {
+        if ([list[i][@"name"] isEqualToString:preset[@"name"]]) { [list removeObjectAtIndex:i]; break; } // то же имя заменяет
+    }
+    [list addObject:preset];
+    while (list.count > 20) [list removeObjectAtIndex:0];
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:kPlusPresetsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+static void CCDeletePlusPreset(NSUInteger idx) {
+    NSMutableArray *list = [CCLoadPlusPresets() mutableCopy];
+    if (idx >= list.count) return;
+    [list removeObjectAtIndex:idx];
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:kPlusPresetsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+static void CCApplyPlusPreset(NSDictionary *preset) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger design = [preset[@"design"] integerValue];
+    (void)design;
+    [ud setBool:NO forKey:kPlusStyle2Key];
+    [ud setBool:NO forKey:kPlusStyle3Key];
+    NSDictionary *vals = preset[@"values"];
+    for (NSString *key in CCPlusPresetKeys()) {
+        id v = vals[key];
+        if (v) [ud setObject:v forKey:PlusKey(key)]; else [ud removeObjectForKey:PlusKey(key)];
+    }
+    [ud synchronize];
+}
+
+// «Оригинал»: первый дизайн со значениями по умолчанию
+static void CCApplyOriginalPlusPreset(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:NO forKey:kPlusStyle2Key];
+    [ud setBool:NO forKey:kPlusStyle3Key];
+    for (NSString *key in CCPlusPresetKeys()) [ud removeObjectForKey:key];
+    [ud synchronize];
+}
+
+static BOOL CCPlusOriginalSelected(void) {
+    if (PlusDesign() != 1) return NO;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in CCPlusPresetKeys()) if ([ud objectForKey:key]) return NO;
+    return YES;
+}
+
+static BOOL CCPlusPresetMatchesCurrent(NSDictionary *preset) {
+    if ([preset[@"design"] integerValue] != PlusDesign()) return NO;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSDictionary *vals = preset[@"values"];
+    for (NSString *key in CCPlusPresetKeys()) {
+        id a = vals[key], b = [ud objectForKey:PlusKey(key)];
+        if (a != b && ![a isEqual:b]) return NO;
+    }
+    return YES;
+}
+
 @interface AccentColorSheetViewController : UIViewController <UIColorPickerViewControllerDelegate>
 @property (nonatomic, strong) UIScrollView *mainScroll;
 @property (nonatomic, assign) ColorTargetType activeColorTarget;
@@ -1452,6 +1569,10 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, UIView *> *rowColorDots;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *presetButtons;
 @property (nonatomic, strong) UIScrollView *accentRow;
+@property (nonatomic, strong) UIScrollView *plusPresetRow;
+@property (nonatomic, strong) NSArray<NSArray<UIView *> *> *tabViews; // вью каждой вкладки
+@property (nonatomic, strong) NSArray<NSNumber *> *tabStartY;
+@property (nonatomic, strong) NSArray<NSNumber *> *tabEndY;
 @property (nonatomic, assign) BOOL addingAccentPreset;
 @property (nonatomic, strong) UILabel *previewSubscribe;
 @property (nonatomic, strong) UIImageView *previewHeart;
@@ -1477,7 +1598,34 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     grabber.layer.cornerRadius = 2.0;
     [self.view addSubview:grabber];
 
-    self.mainScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 22, width, self.view.bounds.size.height - 22)];
+    // закреплённая шапка: название, «Готово» и вкладки
+    CGFloat headerCardW = width - pad * 2;
+    UILabel *modName = [[UILabel alloc] initWithFrame:CGRectMake(pad, 22, headerCardW - 80, 36)];
+    modName.text = @"SuperBitterMod";
+    modName.textColor = [UIColor whiteColor];
+    modName.font = [UIFont systemFontOfSize:30 weight:UIFontWeightHeavy];
+    modName.adjustsFontSizeToFitWidth = YES;
+    [self.view addSubview:modName];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.frame = CGRectMake(width - pad - 70, 26, 70, 30);
+    [closeBtn setTitle:@"Готово" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:ColorFromHex(@"#00B0FF") forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    [closeBtn addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:closeBtn];
+
+    UISegmentedControl *tabs = [[UISegmentedControl alloc] initWithItems:@[@"Акцент", @"Кнопка +", @"Цвета", @"Ещё"]];
+    tabs.frame = CGRectMake(pad, 66, headerCardW, 34);
+    tabs.selectedSegmentIndex = 0;
+    tabs.selectedSegmentTintColor = ColorFromHex(@"#00B0FF");
+    [tabs setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
+                                   NSFontAttributeName: [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]} forState:UIControlStateNormal];
+    [tabs addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:tabs];
+
+    CGFloat scrollTop = 110.0;
+    self.mainScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, scrollTop, width, self.view.bounds.size.height - scrollTop)];
     self.mainScroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.mainScroll.showsVerticalScrollIndicator = YES;
     [self.view addSubview:self.mainScroll];
@@ -1485,32 +1633,21 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     CGFloat y = 10.0;
     CGFloat cardW = width - pad * 2;
 
-    UILabel *modName = [[UILabel alloc] initWithFrame:CGRectMake(pad, y - 4, cardW, 36)];
-    modName.text = @"SuperBitterMod";
-    modName.textColor = [UIColor whiteColor];
-    modName.font = [UIFont systemFontOfSize:30 weight:UIFontWeightHeavy];
-    [self.mainScroll addSubview:modName];
-    y += 44.0;
+    NSArray *tabSnap0 = [self.mainScroll.subviews copy];
+    CGFloat tabStart0 = y;
 
-    UILabel *header = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW - 168, 32)];
+    UILabel *header = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW - 100, 32)];
     header.text = @"Акцентный цвет";
     header.textColor = [UIColor whiteColor];
     header.font = [UIFont boldSystemFontOfSize:22];
     header.adjustsFontSizeToFitWidth = YES;
     [self.mainScroll addSubview:header];
 
-    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.frame = CGRectMake(width - pad - 70, y + 2, 70, 28);
-    [closeBtn setTitle:@"Готово" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:ColorFromHex(@"#00B0FF") forState:UIControlStateNormal];
-    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [closeBtn addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
-    [self.mainScroll addSubview:closeBtn];
     y += 42.0;
 
     self.presetButtons = [NSMutableArray array];
-    // HEX акцентного цвета стоит в шапке, левее «Готово»
-    [self addHexButtonWithFrame:CGRectMake(width - pad - 160, y - 40, 84, 28) target:ColorTargetAccent];
+    // HEX акцентного цвета стоит справа в строке заголовка
+    [self addHexButtonWithFrame:CGRectMake(width - pad - 84, y - 40, 84, 28) target:ColorTargetAccent];
     self.accentRow = [[UIScrollView alloc] initWithFrame:CGRectMake(0, y, width, 64)];
     self.accentRow.showsHorizontalScrollIndicator = NO;
     [self.mainScroll addSubview:self.accentRow];
@@ -1549,6 +1686,11 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     [accPreview addSubview:self.previewHeart];
     y += 100.0;
 
+    NSArray *tabViews0 = [self viewsAddedSince:tabSnap0];
+    CGFloat tabEnd0 = y;
+    NSArray *tabSnap2 = [self.mainScroll.subviews copy];
+    CGFloat tabStart2 = y;
+
     // --- ДОПОЛНИТЕЛЬНЫЕ ЦВЕТА ---
     UILabel *extraTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 28)];
     extraTitle.text = @"Цвета";
@@ -1582,24 +1724,18 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     [self.mainScroll addSubview:ringDesc];
     y += 52.0;
 
+    NSArray *tabViews2 = [self viewsAddedSince:tabSnap2];
+    CGFloat tabEnd2 = y;
+    NSArray *tabSnap3 = [self.mainScroll.subviews copy];
+    CGFloat tabStart3 = y;
+
     // --- ТЕМА ---
     UILabel *themeTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 28)];
-    themeTitle.text = @"Тема";
+    themeTitle.text = @"Отладка";
     themeTitle.textColor = [UIColor whiteColor];
     themeTitle.font = [UIFont boldSystemFontOfSize:26];
     [self.mainScroll addSubview:themeTitle];
     y += 38.0;
-
-    [self addSwitchRowToCard:self.mainScroll atY:y title:@"OLED тёмная тема" isOn:gOLEDEnabled action:@selector(toggleOLED:)];
-    y += 46.0;
-
-    UILabel *oledDesc = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 56)];
-    oledDesc.text = @"Серые фоны больших панелей (комментарии, списки, экраны) становятся чисто чёрными. Поля ввода и кнопки остаются как есть. Работает в тёмной теме TikTok.";
-    oledDesc.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
-    oledDesc.font = [UIFont systemFontOfSize:13.5];
-    oledDesc.numberOfLines = 0;
-    [self.mainScroll addSubview:oledDesc];
-    y += 66.0;
 
     [self addSwitchRowToCard:self.mainScroll atY:y title:@"Инспектор (отладка)" isOn:gInspectorEnabled action:@selector(toggleInspector:)];
     y += 46.0;
@@ -1612,6 +1748,11 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     [self.mainScroll addSubview:inspDesc];
     y += 66.0;
 
+    NSArray *tabViews3 = [self viewsAddedSince:tabSnap3];
+    CGFloat tabEnd3 = y;
+    NSArray *tabSnap1 = [self.mainScroll.subviews copy];
+    CGFloat tabStart1 = y;
+
     // --- КНОПКА ПЛЮС, в том же стиле ---
     UILabel *plusTitle = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 28)];
     plusTitle.text = @"Кнопка Плюс";
@@ -1623,10 +1764,24 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     BOOL plusOn = ([[NSUserDefaults standardUserDefaults] objectForKey:kPlusCustomEnabledKey] == nil) ? YES : [[NSUserDefaults standardUserDefaults] boolForKey:kPlusCustomEnabledKey];
     self.plusEnableSwitch = [self addSwitchRowToCard:self.mainScroll atY:y title:@"Кастомная кнопка" isOn:plusOn action:@selector(togglePlusEnabled:)];
     y += 46.0;
-    self.style2Switch = [self addSwitchRowToCard:self.mainScroll atY:y title:@"Второй дизайн" isOn:(PlusDesign() == 2) action:@selector(toggleStyle2:)];
-    y += 46.0;
-    self.style3Switch = [self addSwitchRowToCard:self.mainScroll atY:y title:@"Третий дизайн" isOn:(PlusDesign() == 3) action:@selector(toggleStyle3:)];
-    y += 46.0;
+    y += 56.0;
+
+    UILabel *presetsLbl = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 22)];
+    presetsLbl.text = @"Пресеты кнопки";
+    presetsLbl.textColor = [UIColor whiteColor];
+    presetsLbl.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    [self.mainScroll addSubview:presetsLbl];
+    y += 30.0;
+    self.plusPresetRow = [[UIScrollView alloc] initWithFrame:CGRectMake(0, y, width, 44)];
+    self.plusPresetRow.showsHorizontalScrollIndicator = NO;
+    [self.mainScroll addSubview:self.plusPresetRow];
+    y += 50.0;
+    UILabel *presetsHint = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 18)];
+    presetsHint.text = @"Нажмите на пресет, чтобы применить. Долгое нажатие удаляет свой пресет.";
+    presetsHint.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    presetsHint.font = [UIFont systemFontOfSize:12.5];
+    [self.mainScroll addSubview:presetsHint];
+    y += 38.0;
 
     UIView *previewCard = [self createCardAtY:y width:cardW height:86];
     [self.mainScroll addSubview:previewCard];
@@ -1693,8 +1848,44 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     [self.mainScroll addSubview:self.blurSlider];
     y += 40.0;
 
-    self.mainScroll.contentSize = CGSizeMake(width, y + 40.0);
+    NSArray *tabViews1 = [self viewsAddedSince:tabSnap1];
+    CGFloat tabEnd1 = y;
+    // порядок вкладок: Акцент, Кнопка +, Цвета, Ещё
+    self.tabViews = @[tabViews0, tabViews1, tabViews2, tabViews3];
+    self.tabStartY = @[@(tabStart0), @(tabStart1), @(tabStart2), @(tabStart3)];
+    self.tabEndY = @[@(tabEnd0), @(tabEnd1), @(tabEnd2), @(tabEnd3)];
+    [self applyTab:0];
     [self refreshAllUIValues];
+}
+
+// Вью, добавленные в прокрутку после снимка
+- (NSArray<UIView *> *)viewsAddedSince:(NSArray *)snapshot {
+    NSMutableArray *added = [NSMutableArray array];
+    for (UIView *v in self.mainScroll.subviews) {
+        if (![snapshot containsObject:v]) [added addObject:v];
+    }
+    return added;
+}
+
+// Показывает вкладку: остальные прячем, выбранную сдвигаем к верху прокрутки
+- (void)applyTab:(NSInteger)sel {
+    if (sel < 0 || sel >= (NSInteger)self.tabViews.count) return;
+    CGFloat baseY = 10.0;
+    for (NSInteger t = 0; t < (NSInteger)self.tabViews.count; t++) {
+        BOOL on = (t == sel);
+        CGFloat dy = baseY - [self.tabStartY[t] doubleValue];
+        for (UIView *v in self.tabViews[t]) {
+            v.hidden = !on;
+            v.transform = on ? CGAffineTransformMakeTranslation(0, dy) : CGAffineTransformIdentity;
+        }
+    }
+    CGFloat h = [self.tabEndY[sel] doubleValue] - [self.tabStartY[sel] doubleValue];
+    self.mainScroll.contentSize = CGSizeMake(self.mainScroll.bounds.size.width, baseY + h + 40.0);
+    [self.mainScroll setContentOffset:CGPointZero animated:NO];
+}
+
+- (void)tabChanged:(UISegmentedControl *)sender {
+    [self applyTab:sender.selectedSegmentIndex];
 }
 
 // Кнопка с HEX-кодом, по нажатию — ручной ввод
@@ -2005,6 +2196,104 @@ typedef NS_ENUM(NSInteger, ColorTargetType) {
     }
     [self updateThirdColorRowState];
     [self.livePlusPreview applyCurrentStyling];
+    [self reloadPlusPresetRow];
+}
+
+// Ряд пресетов: «Оригинал», свои пресеты и кнопка сохранения текущих настроек
+- (void)reloadPlusPresetRow {
+    if (!self.plusPresetRow) return;
+    CGPoint offset = self.plusPresetRow.contentOffset;
+    [self.plusPresetRow.subviews makeObjectsPerformSelector:@selector(removeFromSuperview)];
+    NSArray *presets = CCLoadPlusPresets();
+    NSInteger count = (NSInteger)presets.count;
+    CGFloat x = 16.0;
+    for (NSInteger i = -1; i <= count; i++) {
+        NSString *title;
+        BOOL selected = NO;
+        if (i == -1) { title = @"Оригинал"; selected = CCPlusOriginalSelected(); }
+        else if (i == count) { title = @"＋ Сохранить текущий"; }
+        else { title = presets[i][@"name"]; selected = CCPlusPresetMatchesCurrent(presets[i]); }
+
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+        [b setTitle:title forState:UIControlStateNormal];
+        CGFloat w = ceil([title sizeWithAttributes:@{NSFontAttributeName: b.titleLabel.font}].width) + 30.0;
+        b.frame = CGRectMake(x, 4, w, 36);
+        b.layer.cornerRadius = 18.0;
+        b.tag = i;
+        if (i == count) {
+            b.backgroundColor = [UIColor clearColor];
+            b.layer.borderWidth = 1.5;
+            b.layer.borderColor = ColorFromHex(@"#00B0FF").CGColor;
+            [b setTitleColor:ColorFromHex(@"#00B0FF") forState:UIControlStateNormal];
+            [b addTarget:self action:@selector(savePlusPreset) forControlEvents:UIControlEventTouchUpInside];
+        } else {
+            b.backgroundColor = selected ? ColorFromHex(@"#00B0FF") : [UIColor colorWithWhite:0.20 alpha:1.0];
+            [b setTitleColor:(selected ? [UIColor whiteColor] : [UIColor colorWithWhite:0.85 alpha:1.0]) forState:UIControlStateNormal];
+            [b addTarget:self action:@selector(selectPlusPreset:) forControlEvents:UIControlEventTouchUpInside];
+            if (i >= 0) {
+                UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(deletePlusPreset:)];
+                [b addGestureRecognizer:lp];
+            }
+        }
+        [self.plusPresetRow addSubview:b];
+        x += w + 8.0;
+    }
+    self.plusPresetRow.contentSize = CGSizeMake(x + 8.0, 44);
+    self.plusPresetRow.contentOffset = offset;
+}
+
+- (void)selectPlusPreset:(UIButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0) {
+        CCApplyOriginalPlusPreset();
+    } else {
+        NSArray *list = CCLoadPlusPresets();
+        if (idx >= (NSInteger)list.count) return;
+        CCApplyPlusPreset(list[idx]);
+    }
+    [self reloadControlsForCurrentDesign];
+}
+
+- (void)savePlusPreset {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Новый пресет"
+                                                                   message:@"Сохранить текущие настройки кнопки «+». Пресет с таким же названием будет заменён."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    NSUInteger next = CCLoadPlusPresets().count + 1;
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Название";
+        tf.text = [NSString stringWithFormat:@"Мой пресет %lu", (unsigned long)next];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *name = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name.length == 0) name = @"Пресет";
+        if ([name isEqualToString:@"Оригинал"]) name = @"Оригинал 2"; // имя занято встроенным пресетом
+        CCSavePlusPreset(CCCapturePlusPreset(name));
+        [weakSelf reloadPlusPresetRow];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)deletePlusPreset:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSInteger idx = g.view.tag;
+    NSArray *list = CCLoadPlusPresets();
+    if (idx < 0 || idx >= (NSInteger)list.count) return;
+    NSString *name = list[idx][@"name"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Удалить «%@»?", name]
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Удалить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        CCDeletePlusPreset((NSUInteger)idx);
+        [weakSelf reloadPlusPresetRow];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // когда 3-й цвет выключен, его строка гаснет и не нажимается
@@ -2619,6 +2908,8 @@ static void InitCustomAccentTweak(void) {
     for (NSString *key in design2) defaults[[key stringByAppendingString:@"_2"]] = design2[key];
     for (NSString *key in design3) defaults[[key stringByAppendingString:@"_3"]] = design3[key];
     [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kPlusStyle2Key];
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kPlusStyle3Key];
     gOLEDEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kOLEDEnabledKey];
     gInspectorEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kDebugInspectorKey];
     gAccent2Active = [[NSUserDefaults standardUserDefaults] boolForKey:kAccent2EnabledKey];
