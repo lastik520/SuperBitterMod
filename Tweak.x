@@ -745,6 +745,144 @@ static void CCDumpWalk(UIView *v, CGPoint pt, UIWindow *win, int depth, NSMutabl
 }
 @end
 
+// ---------- Сканеры экрана: список нужных вью и слоёв одним нажатием ----------
+static NSArray<UIWindow *> *CCAllWindows(void) {
+    NSMutableArray *r = [NSMutableArray array];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) [r addObject:w];
+    }
+    return r;
+}
+
+static BOOL CCClassNameInteresting(NSString *name) {
+    static NSArray *keys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"like", @"digg", @"heart", @"dislike", @"reply", @"comment", @"avatar", @"story", @"ring", @"halo", @"follow"];
+    });
+    NSString *l = name.lowercaseString;
+    for (NSString *k in keys) if ([l containsString:k]) return YES;
+    return NO;
+}
+
+static void CCScanViews(UIView *v, UIWindow *win, NSMutableString *out, int *count) {
+    if (*count >= 160 || IsInsideCustomSheet(v)) return;
+    NSString *cn = NSStringFromClass([v class]);
+    if (!v.hidden && v.alpha > 0.01 && CCClassNameInteresting(cn)) {
+        CGRect fr = [v convertRect:v.bounds toView:win];
+        if (CGRectIntersectsRect(fr, win.bounds) && fr.size.width > 1 && fr.size.height > 1) {
+            NSMutableString *line = [NSMutableString stringWithFormat:@"%@ (%.0f,%.0f %.0fx%.0f)", cn, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height];
+            if (v.backgroundColor) [line appendFormat:@" bg=%@", CCColorDesc(v.backgroundColor)];
+            if ([v isKindOfClass:[UILabel class]]) {
+                NSString *t = ((UILabel *)v).text ?: @"";
+                if (t.length > 16) t = [[t substringToIndex:16] stringByAppendingString:@"…"];
+                [line appendFormat:@" text=\"%@\"", t];
+            } else if ([v isKindOfClass:[UIImageView class]]) {
+                UIImageView *iv = (UIImageView *)v;
+                [line appendFormat:@" image=%.0fx%.0f tint=%@", iv.image.size.width, iv.image.size.height, CCColorDesc(iv.tintColor)];
+            }
+            NSMutableArray *kids = [NSMutableArray array];
+            for (UIView *s in v.subviews) { if (kids.count >= 6) break; [kids addObject:NSStringFromClass([s class])]; }
+            if (kids.count) [line appendFormat:@" subviews=[%@]", [kids componentsJoinedByString:@", "]];
+            NSMutableString *chain = [NSMutableString string];
+            UIView *p = v.superview;
+            for (int d = 0; p && d < 4; d++, p = p.superview) [chain appendFormat:@" < %@", NSStringFromClass([p class])];
+            [line appendString:chain];
+            [out appendFormat:@"%@\n", line];
+            (*count)++;
+        }
+    }
+    NSArray *subs = [v.subviews copy];
+    for (UIView *s in subs) CCScanViews(s, win, out, count);
+}
+
+static NSString *CCBuildViewScan(void) {
+    UIWindow *first = CCAllWindows().firstObject;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"Скан вью (лайки, комментарии, аватарки, истории): экран %.0fx%.0f, тема=%ld\n",
+        first.bounds.size.width, first.bounds.size.height, (long)first.traitCollection.userInterfaceStyle];
+    int count = 0;
+    for (UIWindow *w in CCAllWindows()) CCScanViews(w, w, out, &count);
+    if (count == 0) [out appendString:@"(ничего не найдено)\n"];
+    return out;
+}
+
+static NSString *CCLayerDetails(CALayer *l) {
+    NSMutableString *s = [NSMutableString string];
+    if (l.hidden) [s appendString:@" HIDDEN"];
+    CCAppendLayerCompositing(s, l);
+    if ([l isKindOfClass:[CAGradientLayer class]]) {
+        CAGradientLayer *gl = (CAGradientLayer *)l;
+        NSMutableArray *cs = [NSMutableArray array];
+        for (id o in gl.colors) {
+            if (CFGetTypeID((__bridge CFTypeRef)o) == CGColorGetTypeID()) [cs addObject:CCPlainColorDesc([UIColor colorWithCGColor:(__bridge CGColorRef)o])];
+        }
+        [s appendFormat:@" colors=[%@] from(%.1f,%.1f) to(%.1f,%.1f) type=%@", [cs componentsJoinedByString:@" "], gl.startPoint.x, gl.startPoint.y, gl.endPoint.x, gl.endPoint.y, gl.type];
+        if (gl.locations.count) [s appendFormat:@" locations=%@", [gl.locations componentsJoinedByString:@","]];
+    } else if ([l isKindOfClass:[CAShapeLayer class]]) {
+        CAShapeLayer *sl = (CAShapeLayer *)l;
+        if (sl.fillColor) [s appendFormat:@" fill=%@", CCPlainColorDesc([UIColor colorWithCGColor:sl.fillColor])];
+        if (sl.strokeColor) [s appendFormat:@" stroke=%@ width=%.1f", CCPlainColorDesc([UIColor colorWithCGColor:sl.strokeColor]), sl.lineWidth];
+        [s appendFormat:@" fillRule=%@", sl.fillRule];
+    }
+    return s;
+}
+
+static NSString *CCOwnerChain(UIView *owner) {
+    NSMutableString *chain = [NSMutableString string];
+    int d = 0;
+    for (UIView *p = owner; p && d < 5; p = p.superview, d++) [chain appendFormat:@"%@%@", d ? @" < " : @"", NSStringFromClass([p class])];
+    return chain;
+}
+
+static BOOL CCIsRingLikeShape(CALayer *l) {
+    if (![l isKindOfClass:[CAShapeLayer class]]) return NO;
+    CGSize s = l.bounds.size;
+    if (s.width < 20 || s.width > 160 || fabs(s.width - s.height) > 4) return NO;
+    return CCShapeMaskLooksLikeRing(l);
+}
+
+static void CCScanLayerTree(CALayer *layer, UIView *owner, UIWindow *win, int depth, NSMutableString *out, int *count) {
+    if (depth > 8) return;
+    for (CALayer *l in layer.sublayers) {
+        if (*count >= 80) return;
+        if ([l.delegate isKindOfClass:[UIView class]]) continue; // слои вложенных вью обойдём вместе с ними
+        BOOL interesting = [l isKindOfClass:[CAGradientLayer class]] || CCIsRingLikeShape(l);
+        if (interesting && !l.hidden) {
+            CGRect lf = [l convertRect:l.bounds toLayer:win.layer];
+            if (CGRectIntersectsRect(lf, win.bounds)) {
+                [out appendFormat:@"%@ (%.0f,%.0f %.0fx%.0f)%@  вью: %@\n", NSStringFromClass([l class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height, CCLayerDetails(l), CCOwnerChain(owner)];
+                (*count)++;
+            }
+        }
+        CCScanLayerTree(l, owner, win, depth + 1, out, count);
+    }
+}
+
+static void CCScanLayers(UIView *v, UIWindow *win, NSMutableString *out, int *count) {
+    if (*count >= 80 || IsInsideCustomSheet(v) || v.hidden) return;
+    if ([v.layer isKindOfClass:[CAGradientLayer class]]) {
+        CGRect lf = [v convertRect:v.bounds toView:win];
+        if (CGRectIntersectsRect(lf, win.bounds)) {
+            [out appendFormat:@"[слой самой вью] %@ (%.0f,%.0f %.0fx%.0f)%@  вью: %@\n", NSStringFromClass([v.layer class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height, CCLayerDetails(v.layer), CCOwnerChain(v)];
+            (*count)++;
+        }
+    }
+    CCScanLayerTree(v.layer, v, win, 0, out, count);
+    NSArray *subs = [v.subviews copy];
+    for (UIView *s in subs) CCScanLayers(s, win, out, count);
+}
+
+static NSString *CCBuildLayerScan(void) {
+    UIWindow *first = CCAllWindows().firstObject;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"Скан градиентов и колец: экран %.0fx%.0f, тема=%ld, кольца=%d\n",
+        first.bounds.size.width, first.bounds.size.height, (long)first.traitCollection.userInterfaceStyle, gStoryRingEnabled];
+    int count = 0;
+    for (UIWindow *w in CCAllWindows()) CCScanLayers(w, w, out, &count);
+    if (count == 0) [out appendString:@"(ничего не найдено)\n"];
+    return out;
+}
+
 static void CCInstallInspectorOnWindow(UIWindow *w) {
     if (!w || objc_getAssociatedObject(w, kCCInspectorGestureKey)) return;
     UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:[CCInspectorTarget shared] action:@selector(handle:)];
@@ -1258,7 +1396,7 @@ static UIBezierPath *Plus3CenterPath(void) { return PlusPathFromOps(kPlus3Center
     // через который просвечивает чёрный фон. Плюсик на отдельном слое и не меняется.
     CGFloat artScale = self.artLayer.transform.m11;
     if (artScale <= 0.0) artScale = 0.2;
-    self.centerLayer.lineWidth = 0.4 / artScale; // около 0,4 pt на экране
+    self.centerLayer.lineWidth = (self.design >= 2) ? (0.4 / artScale) : 0.0; // около 0,4 pt на экране; у оригинала без обводки
     self.centerLayer.lineJoin = kCALineJoinRound;
     [self.centerLayer cc_setStrokeColor:centerColor.CGColor];
 
@@ -1621,6 +1759,14 @@ static BOOL CCPlusPresetMatchesCurrent(NSDictionary *preset) {
     tabs.selectedSegmentTintColor = ColorFromHex(@"#00B0FF");
     [tabs setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor],
                                    NSFontAttributeName: [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]} forState:UIControlStateNormal];
+    // убираем тонкие вертикальные разделители между вкладками
+    UIImage *noDivider = [UIImage new];
+    UIControlState dividerStates[] = {UIControlStateNormal, UIControlStateSelected, UIControlStateHighlighted};
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            [tabs setDividerImage:noDivider forLeftSegmentState:dividerStates[a] rightSegmentState:dividerStates[b] barMetrics:UIBarMetricsDefault];
+        }
+    }
     [tabs addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:tabs];
 
@@ -1748,6 +1894,18 @@ static BOOL CCPlusPresetMatchesCurrent(NSDictionary *preset) {
     [self.mainScroll addSubview:inspDesc];
     y += 66.0;
 
+    [self addActionButtonWithTitle:@"Скопировать список вью: лайки, комментарии, аватарки" atY:y action:@selector(copyViewScan:)];
+    y += 58.0;
+    [self addActionButtonWithTitle:@"Скопировать градиенты и кольца на экране" atY:y action:@selector(copyLayerScan:)];
+    y += 58.0;
+    UILabel *scanDesc = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 56)];
+    scanDesc.text = @"Откройте нужный экран (комментарии или профиль с кольцом истории), вызовите настройки мода и нажмите кнопку. Затем вставьте текст в чат.";
+    scanDesc.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    scanDesc.font = [UIFont systemFontOfSize:13.5];
+    scanDesc.numberOfLines = 0;
+    [self.mainScroll addSubview:scanDesc];
+    y += 66.0;
+
     NSArray *tabViews3 = [self viewsAddedSince:tabSnap3];
     CGFloat tabEnd3 = y;
     NSArray *tabSnap1 = [self.mainScroll.subviews copy];
@@ -1764,7 +1922,7 @@ static BOOL CCPlusPresetMatchesCurrent(NSDictionary *preset) {
     BOOL plusOn = ([[NSUserDefaults standardUserDefaults] objectForKey:kPlusCustomEnabledKey] == nil) ? YES : [[NSUserDefaults standardUserDefaults] boolForKey:kPlusCustomEnabledKey];
     self.plusEnableSwitch = [self addSwitchRowToCard:self.mainScroll atY:y title:@"Кастомная кнопка" isOn:plusOn action:@selector(togglePlusEnabled:)];
     y += 46.0;
-    y += 56.0;
+    y += 10.0;
 
     UILabel *presetsLbl = [[UILabel alloc] initWithFrame:CGRectMake(pad, y, cardW, 22)];
     presetsLbl.text = @"Пресеты кнопки";
@@ -1856,6 +2014,39 @@ static BOOL CCPlusPresetMatchesCurrent(NSDictionary *preset) {
     self.tabEndY = @[@(tabEnd0), @(tabEnd1), @(tabEnd2), @(tabEnd3)];
     [self applyTab:0];
     [self refreshAllUIValues];
+}
+
+- (UIButton *)addActionButtonWithTitle:(NSString *)title atY:(CGFloat)y action:(SEL)action {
+    CGFloat width = self.mainScroll.bounds.size.width;
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(16, y, width - 32, 48);
+    b.backgroundColor = [UIColor colorWithWhite:0.165 alpha:1.0];
+    b.layer.cornerRadius = 12.0;
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.mainScroll addSubview:b];
+    return b;
+}
+
+- (void)flashCopied:(UIButton *)b {
+    NSString *old = [b titleForState:UIControlStateNormal];
+    [b setTitle:@"Скопировано ✓" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [b setTitle:old forState:UIControlStateNormal];
+    });
+}
+
+- (void)copyViewScan:(UIButton *)sender {
+    [UIPasteboard generalPasteboard].string = CCBuildViewScan();
+    [self flashCopied:sender];
+}
+
+- (void)copyLayerScan:(UIButton *)sender {
+    [UIPasteboard generalPasteboard].string = CCBuildLayerScan();
+    [self flashCopied:sender];
 }
 
 // Вью, добавленные в прокрутку после снимка
